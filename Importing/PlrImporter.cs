@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Security.Cryptography;
 using Terraria;
 using Terraria.ID;
 using Terraria.IO;
@@ -26,19 +27,17 @@ internal sealed class PlrImporter
     /// </summary>
     public Player Load(string path, ExportAccount account)
     {
-        PlayerFileData? fileData = Player.LoadPlayer(path, cloudSave: false);
-        Player? player = fileData?.Player;
-
-        if (player is null)
+        PlayerFileData? fileData;
+        try
         {
-            throw new InvalidDataException("Terraria 没有从人物文件中读出角色数据。");
+            fileData = Player.LoadPlayer(path, cloudSave: false);
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or CryptographicException)
+        {
+            throw new InvalidDataException("人物文件读取失败，无法导入。");
         }
 
-        if (player.Loadouts is null || player.Loadouts.Length == 0)
-        {
-            throw new InvalidDataException("人物文件缺少 Loadout 数据，无法导入。");
-        }
-
+        Player player = ValidateLoadedPlayer(fileData?.Player);
         IReadOnlyList<string> warnings = NormalizeImportedPlayer(player);
         foreach (string warning in warnings)
         {
@@ -49,14 +48,44 @@ internal sealed class PlrImporter
     }
 
     /// <summary>
+    /// 原生加载器失败时仍可能返回带有默认 Loadout 的 Player，必须先确认加载成功。
+    /// </summary>
+    internal static Player ValidateLoadedPlayer(Player? player)
+    {
+        if (player is null)
+        {
+            throw new InvalidDataException("Terraria 没有从人物文件中读出角色数据。");
+        }
+
+        if (player.loadStatus != StatusID.Ok)
+        {
+            throw new InvalidDataException("人物文件损坏或版本不受支持，无法导入。");
+        }
+
+        // TShock 的 CopyCharacter 固定读取三个 Loadout，部分数组不能安全写入 SSC。
+        if (player.Loadouts is null || player.Loadouts.Length < 3)
+        {
+            throw new InvalidDataException("人物文件缺少完整的 Loadout 数据，无法导入。");
+        }
+
+        return player;
+    }
+
+    /// <summary>
     /// 把已经读取的 Player 转成 TShock PlayerData，并通过独立数据库连接写入 SSC。
     /// </summary>
-    public void WriteToSsc(Player player, ExportAccount account)
+    public void WriteToSsc(
+        Player player,
+        ExportAccount account,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         PlayerData data = BuildPlayerData(player, account);
+        cancellationToken.ThrowIfCancellationRequested();
 
         using CharacterDatabase database = CharacterDatabase.OpenForWrite();
-        database.UpsertCharacter(account.Id, data);
+        cancellationToken.ThrowIfCancellationRequested();
+        database.UpsertCharacter(account.Id, data, cancellationToken);
     }
 
     internal static PlayerData BuildPlayerData(Player player, ExportAccount account)
@@ -69,14 +98,11 @@ internal sealed class PlrImporter
         ExportAccount account,
         out OfflinePlayer proxy)
     {
-        if (FakePlayerField is null)
-        {
-            throw new NotSupportedException(
-                "当前 TShock 版本无法创建离线导入玩家，找不到 TSPlayer.FakePlayer 字段。");
-        }
+        FieldInfo fakePlayerField = FakePlayerField ?? throw new NotSupportedException(
+            "当前 TShock 版本无法创建离线导入玩家，找不到 TSPlayer.FakePlayer 字段。");
 
         proxy = new OfflinePlayer(account.Name);
-        FakePlayerField.SetValue(proxy, player);
+        fakePlayerField.SetValue(proxy, player);
         proxy.Account = new UserAccount
         {
             ID = account.Id,

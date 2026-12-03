@@ -6,10 +6,10 @@
 
 本项目面向：
 
-- TShock `6.1.0`
-- Terraria `1.4.5.6`
+- TShock `6.2.1`
+- Terraria `1.4.5.8`
 - .NET `9.0`
-- SQLite 和 MySQL 存储后端
+- SQLite、MySQL 和 PostgreSQL 存储后端
 
 不接受未经说明的大规模重构、无关依赖升级或破坏旧配置兼容性的改动。
 
@@ -26,7 +26,7 @@
 - PowerShell
 - .NET 9 SDK
 - 可访问 NuGet
-- 单元测试不要求启动 TShock 服务器，但涉及 TShock/Terraria 运行时行为时，需要在 TShock 6.1.0 环境验证
+- 单元测试不要求启动 TShock 服务器，但涉及 TShock/Terraria 运行时行为时，需要在 TShock 6.2.1 环境验证
 
 ## 构建与测试
 
@@ -36,3 +36,7 @@
 dotnet restore TShockPlrExporter.csproj
 dotnet build TShockPlrExporter.csproj -c Release --no-restore --nologo
 dotnet test tests/TShockPlrExporter.Tests/TShockPlrExporter.Tests.csproj -c Release --nologo
+
+```
+
+提交前必须通过 Release 构建和完整测试。涉及导入、在线会话或关闭行为时，同时更新架构与对应 runbook；单元测试不能代替真实服务器验收。

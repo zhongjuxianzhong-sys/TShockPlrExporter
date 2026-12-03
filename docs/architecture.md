@@ -21,6 +21,7 @@
 | `Exporting/PlrExporter.cs` | 把 SSC 记录还原为 `Player`、安全命名、写 `.plr`、导出备份与轮转 | 决定命令权限或向玩家发送消息 |
 | `Exporting/MainThreadQueue.cs` | 把必须访问 Terraria/TShock 主线程状态的工作排队执行 | 执行批量数据库查询或长时间阻塞工作 |
 | `Importing/PlrImporter.cs` | 校验导入路径、读取 `.plr`、规范化危险字段、构建 `PlayerData` 并写回 SSC | 查询并踢出在线玩家 |
+| `OperationCoordinator.cs`、`OperationLifetime.cs` | 跨实例任务租约、账号导入保护、后台任务关闭与取消 | 在主线程阻塞等待后台任务 |
 | `tests/` | 覆盖纯逻辑、路径边界、数据编解码和主线程队列 | 代替真实 TShock 服务器上的端到端验收 |
 
 ## 数据流
@@ -31,14 +32,14 @@
 /player
   -> Plugin 在后台线程启动任务
   -> CharacterDatabase 读取 Users 与 tsCharacter
-  -> 同步在线目标玩家的 SSC 数据
+  -> 在主线程采集在线目标玩家的独立 SSC 快照
   -> PlrExporter 构建 Terraria.Player
   -> 备份同名 .plr 并写出新文件
   -> 校验文件存在且非空
   -> Plugin 汇总结果并写日志
 ```
 
-导出在后台线程执行，避免批量查询、玩家构造和文件写盘阻塞 TShock 主循环。写盘使用 Terraria 内部保存入口；只有内部入口不可用时，才在主线程短临界区内临时关闭 `Main.ServerSideCharacter`，并在 `finally` 中恢复。
+导出在后台线程执行，避免批量查询、玩家构造和文件写盘阻塞 TShock 主循环。在线快照通过 `PlayerData.CopyCharacter` 采集，在主线程复制其共享的 `hideVisuals` 数组，并改用 `sscDeathsPVE/PVP` 服务器死亡计数。后台转换快照直接写 `.plr`，不延迟回写 SSC，以免覆盖 TShock 稍后保存的新状态。离线、忽略 SSC 或未完成进服的账号使用数据库已有数据。写盘使用 Terraria 内部保存入口；只有内部入口不可用时，才在主线程短临界区内临时关闭 `Main.ServerSideCharacter`，并在 `finally` 中恢复。
 
 ### 导入
 
@@ -46,14 +47,15 @@
 /playerimport
   -> Plugin 在后台线程启动任务
   -> ResolveInputPath 校验 PlayerImports 下的普通 .plr 文件名
-  -> PlrImporter 读取 .plr 并规范化危险字段
+  -> PlrImporter 确认 loadStatus == StatusID.Ok 和完整 Loadout 后规范化字段
+  -> 建立账号登录保护租约
   -> 确保目标账号离线
   -> 若已有 SSC，先导出导入前备份
   -> CharacterDatabase 在事务中 upsert tsCharacter
-  -> Plugin 汇总结果并写日志
+  -> Plugin 汇总结果并写日志，释放登录保护租约
 ```
 
-导入只在确认文件可读且目标账号离线后才覆盖 SSC。备份失败、等待离线超时或玩家重新上线时，不继续写入。
+导入只在确认文件原生加载成功且目标账号离线后才覆盖 SSC。非空默认失败角色也会被拒绝。登录保护涵盖普通 `PlayerPreLogin` 和优先于 TShock 的 `ContinueConnecting2` 封包拦截（UUID 自动登录绕过前者）；离线判断包括已认证但尚未 spawn 的连接，检查回到主线程形成同步登录屏障。保护覆盖备份、复查和事务提交，所有退出路径通过租约释放。备份失败、离线超时、复查重新上线或提交前收到卸载取消时不继续写入。第三方绕过标准钩子直接赋账号的登录实现不在此保证范围内。
 
 ## 数据模型与兼容性
 
@@ -71,20 +73,22 @@ PostgreSQL 的表名由 TShock 以双引号创建（`"Users"`、`"tsCharacter"`�
 ## 并发模型
 
 1. 命令入口只做参数校验、任务互斥和后台调度，不在命令线程执行重活。
-2. 导出和导入共享一个运行时互斥，同一时间只允许一个玩家存档任务。
+2. 导出和导入共享静态任务租约，同一时间只允许一个玩家存档任务；旧实例收尾期间新实例不能开始任务。
 3. 后台任务通过 `MainThreadQueue` 执行必须回到 Terraria/TShock 主线程的动作：
    - 向在线玩家发送网络消息。
-   - 同步在线玩家 SSC 数据。
+   - 采集在线玩家独立 SSC 快照及检查已认证连接。
    - 导入前踢出在线玩家。
    - 导出回退方案中临时切换 `Main.ServerSideCharacter`。
 4. `MainThreadQueue.Invoke` 会阻塞等待主线程抽取队列，只能从后台线程调用。
 5. TShock 控制台输出可直接写日志，不应为了控制台结果依赖主线程队列。
+6. 队列的入队、关闭、领取和取消通过同一锁协调；15 秒超时和关闭只能撤回未开始项，已开始项必须等完成，不能提前释放任务互斥。
+7. 卸载拒绝新任务、取消后台工作、关闭队列；不在主线程阻塞等待。取消源和登录钩子延迟到旧任务结束才释放。事务在提交前检查取消并回滚；已开始的同步提交或保存允许安全收尾，不保证强停。
 
 ## 必须保持的不变量
 
 - 导出不能长时间改写 `Main.ServerSideCharacter`，也不能把回退值与失败路径留成全局状态。
-- 导出在线玩家前必须先尝试把当前角色状态同步到 SSC。
-- 导入前目标账号必须离线，避免旧在线会话稍后保存并覆盖导入结果。
+- 导出在线玩家前必须先尝试采集独立当前 SSC 快照，不为导出延迟改写数据库。
+- 导入必须先确认原生加载状态成功；目标账号离线且登录保护覆盖备份和写入，避免旧会话覆盖导入结果。
 - 覆盖已有 SSC 前必须先成功导出备份。
 - 导入参数只能是 `PlayerImports` 目录下的 `.plr` 文件名，拒绝绝对路径、子目录和路径穿越。
 - 导出路径必须经过文件名清洗并限制在目标目录内。
@@ -112,3 +116,5 @@ PostgreSQL 的表名由 TShock 以双引号创建（`"Users"`、`"tsCharacter"`�
 调整关键取舍时：
 
 - 在 [`decisions/`](decisions/) 新增 ADR，并链接到受影响文档。
+
+维护后的并发与快照取舍见 [ADR 0006](decisions/0006-safe-operation-lifecycle-and-snapshots.md)。

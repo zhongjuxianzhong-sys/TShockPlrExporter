@@ -77,7 +77,7 @@ dotnet test tests/TShockPlrExporter.Tests/TShockPlrExporter.Tests.csproj -c Rele
 - 只有后台线程可以调用 `MainThreadQueue.Invoke` 并阻塞等待；从主线程调用会造成死锁。
 - 发给在线玩家的网络消息必须回到主线程；控制台输出可直接写 `TShock.Log`。
 - 调整 `Main.ServerSideCharacter` 只能作为导出保存的短临界区回退方案，并必须在 `finally` 中恢复原值。不要把它当作常驻开关。
-- 导出在线账号前先同步其 SSC 数据；导入前必须确保目标账号离线。在线旧会话可能覆盖导入结果。
+- 导出在线账号前在主线程采集独立 SSC 快照，后台使用快照写 `.plr`，不得为导出延迟回写旧快照覆盖 SSC；导入前必须确保目标账号离线。在线旧会话可能覆盖导入结果。
 
 ## 数据与安全要求
 

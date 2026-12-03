@@ -7,7 +7,7 @@ TShockPlrExporter 是一个用于 TShock 服务器的人物存档导入导出插
 - TShock: `6.2.1`
 - Terraria: `1.4.5.8`
 - 目标框架: `.NET 9.0`
-- 插件版本: `1.4.0`
+- 插件版本: `1.4.1`
 
 插件主要面向已开启服务器端人物存档（SSC）的 TShock 服务器。
 
@@ -19,10 +19,11 @@ TShockPlrExporter 是一个用于 TShock 服务器的人物存档导入导出插
 - 从 `tshock/PlayerImports` 导入 `.plr` 存档并覆盖指定账号的 SSC 数据。
 - 插件加载时会自动创建 `PlayerExports`、`PlayerImports`、`PlayerSscBackups` 目录。
 - 导入覆盖前自动把目标账号当前的 SSC 数据备份到 `tshock/PlayerSscBackups`。
-- 目标账号在线时，导入前会自动踢出该账号的在线会话，确认离线后再写入 SSC。
+- 目标账号在线时，导入前会自动踢出该账号的在线会话，确认离线后再写入 SSC。导入期间暂时拒绝目标账号登录和 UUID 自动重连。
+- 损坏、截断或更高版本的 `.plr` 会在踢人和覆盖 SSC 前被拒绝。
 - 输出 Terraria 原生 `.plr` 文件。
 - 支持 SQLite、MySQL 与 PostgreSQL 三种 TShock 存储后端，按 `tshock/config.json` 的配置自动选择。
-- 导出前先把在线玩家的 SSC 数据同步落库，避免导出到过期内容。
+- 导出在线玩家时采集当前 SSC 角色快照，不为导出额外写数据库；离线账号使用已保存的数据。
 - 同名文件已存在时，会先改名为带毫秒时间戳的 `.plr.bak` 备份，并只保留最新的 10 份。
 - 导出完成后会检查目标文件是否存在且非空，避免误报成功。
 - 导出和导入在后台线程执行，不阻塞服务器主循环；同一时间只允许一个玩家存档任务。
@@ -46,7 +47,7 @@ TShockPlrExporter 是一个用于 TShock 服务器的人物存档导入导出插
 
 导出命令会立刻返回「导出任务已开始」，随后在完成时发送一条汇总结果。批量导出不会逐个账号回显，避免把执行者刷下线。
 
-导入前需要把 `.plr` 文件放进 `tshock/PlayerImports`。导入参数只接受文件名，不接受子目录、绝对路径或路径穿越。目标账号在线时会先被踢出，导入成功后该账号重新登录即可加载新存档。
+导入前需要把 `.plr` 文件放进 `tshock/PlayerImports`。导入参数只接受文件名，不接受子目录、绝对路径或路径穿越。目标账号在线时会先被踢出，导入期间目标账号不能重新登录，导入成功后重新登录即可加载新存档。
 
 `/exportplr` 仍保留为导出的兼容别名，`/importplr` 是导入的兼容别名。
 
@@ -129,14 +130,14 @@ TShockPlrExporter/
 │   ├── runbooks/
 │   │   ├── ssc-operations.md    SSC 导入导出 Runbook
 │   │   ├── online-players.md    在线玩家 Runbook
-│   │   ├── database-backends.md SQLite/MySQL Runbook
+│   │   ├── database-backends.md SQLite/MySQL/PostgreSQL Runbook
 │   │   ├── backup-recovery.md   备份与恢复 Runbook
 │   │   └── main-thread-scheduling.md 主线程调度 Runbook
 │   └── decisions/               架构决策记录（ADR）
 ├── Properties/
 │   └── AssemblyInfo.cs          测试程序集访问内部类型的声明
 ├── Data/                        数据访问（namespace TShockPlrExporter.Data）
-│   ├── CharacterDatabase.cs     连接 SQLite/MySQL，读取 Users 与 tsCharacter
+│   ├── CharacterDatabase.cs     连接 SQLite/MySQL/PostgreSQL，读取 Users 与 tsCharacter
 │   ├── CharacterRecord.cs       一行 SSC 人物数据的内存表示
 │   └── ExportAccount.cs         待导出的账号（ID + 用户名）
 ├── Exporting/                   导出实现（namespace TShockPlrExporter.Exporting）
@@ -171,12 +172,12 @@ TShockPlrExporter/
 
 - [`docs/README.md`](docs/README.md)：文档分层与运行手册路由。
 - [`docs/architecture.md`](docs/architecture.md)：组件边界、数据流、数据库访问、保存路径、在线玩家和并发不变量。
-- [`docs/runbooks/`](docs/runbooks/)：SSC、在线玩家、SQLite/MySQL、备份恢复和主线程调度排障流程。
+- [`docs/runbooks/`](docs/runbooks/)：SSC、在线玩家、SQLite/MySQL/PostgreSQL、备份恢复和主线程调度排障流程。
 - [`docs/decisions/`](docs/decisions/)：关键架构取舍记录。
 
 ### 技术摘要
 
-TShock 的 SSC 人物数据保存在 `tsCharacter`。插件在后台线程读取或写入角色数据，只在发送在线玩家消息、同步在线 SSC、踢出导入目标或执行保存回退时回到 Terraria 主线程。覆盖已有 SSC 前会先备份；导入要求目标账号离线；导出结果会校验文件存在且非空。完整实现约束与排障流程见上面的开发者文档入口。
+TShock 的 SSC 人物数据保存在 `tsCharacter`。插件在后台线程读取或写入角色数据，只在发送在线玩家消息、采集在线 SSC 快照、踢出导入目标或执行保存回退时回到 Terraria 主线程。覆盖已有 SSC 前会先备份；导入要求目标账号离线；导出结果会校验文件存在且非空。完整实现约束与排障流程见上面的开发者文档入口。
 
 ## 导出内容范围
 
@@ -195,13 +196,14 @@ TShock 的 SSC 人物数据保存在 `tsCharacter`。插件在后台线程读取
 
 ## 限制
 
-- 只能导出 TShock 已保存到 `tsCharacter` 的服务器端人物数据。
+- 导出范围为 TShock 的 SSC 字段；在线账号采集当前快照，离线账号只能导出 `tsCharacter` 已保存的数据。
 - 如果某些客户端本地状态从未被 TShock 保存，插件无法凭空还原。
 - 导入只会读取 `tshock/PlayerImports` 下的文件名，不提供网页上传或任意服务器路径导入。
 - 导入不会创建 TShock 账号，目标账号必须已经存在于 `Users` 表中。
 - 导出和导入只会处理人物数据及必要的在线会话；插件不会改动账号密码、权限、UUID、区域等其他内容。
 - PostgreSQL 后端需要 TShock `6.2` 及以上版本；插件按 TShock 的 `Postgres*` 配置独立连接，只读取 `Users` 与 `tsCharacter`。
-- 每个账号最多保留 10 份 `.plr.bak` 备份，更旧的会在导出时被删除。如需长期留存，请自行归档。
+- `PlayerExports` 和 `PlayerSscBackups` 均按账号保留一个当前 `.plr` 与最多 10 份历史 `.plr.bak`；更旧的在轮转时删除，长期留存需自行归档。
+- 导入前备份是人物 `.plr` 转换，不是数据库原始快照；精确恢复仍需数据库备份。
 - 建议执行批量导出或导入前备份整个 `tshock` 目录，尤其是数据库文件。
 
 ## 常见问题
@@ -211,7 +213,7 @@ TShock 的 SSC 人物数据保存在 `tsCharacter`。插件在后台线程读取
 1.1.1 起控制台的结果消息直接写控制台和日志，不再依赖游戏主循环，正常情况下必定会出现。如果仍然只
 有开始提示，按下面的顺序排查：
 
-- 确认服务器加载的是新版本。启动信息里会打印 `[TShockPlrExporter] v1.4.0 已就绪`，看不到版本号说明
+- 确认服务器加载的是新版本。启动信息里会打印 `[TShockPlrExporter] v1.4.1 已就绪`，看不到版本号说明
   `ServerPlugins` 里还是旧 DLL。
 - 在 TShock 日志里搜索 `[TShockPlrExporter]`。汇总结果无条件写日志，导出成功、失败、异常都能在这里看到。
 - 再执行一次 `/player` 或 `/playerimport`。如果提示「已有玩家存档任务正在执行（已运行 N 秒）」，说明上一个任务还卡着，
@@ -257,4 +259,4 @@ TShock 的 SSC 人物数据保存在 `tsCharacter`。插件在后台线程读取
 
 ### 导入失败后原角色是否还在
 
-只要目标账号已有 SSC 数据，覆盖前会先备份到 `tshock/PlayerSscBackups`。如果导入过程失败，原数据库数据不会被修改；如需恢复，可将备份 `.plr` 重新放回 `PlayerImports` 后再导入。
+只要目标账号已有 SSC 数据，覆盖前会先备份到 `tshock/PlayerSscBackups`。如果导入在事务提交前失败或收到卸载取消，原数据库数据不会被修改；已经开始的同步提交必须等结果，不能强行中止；如需恢复，可将备份 `.plr` 重新放回 `PlayerImports` 后再导入。

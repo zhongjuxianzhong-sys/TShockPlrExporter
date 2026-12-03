@@ -351,8 +351,9 @@ internal sealed class CharacterDatabase : IDisposable
     /// <summary>
     /// 导入使用独立连接直接 upsert tsCharacter，避免依赖 TShock 的共享数据库连接或游戏主线程。
     /// </summary>
-    public void UpsertCharacter(int accountId, PlayerData data)
+    public void UpsertCharacter(int accountId, PlayerData data, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using IDbTransaction transaction = connection.BeginTransaction();
 
         try
@@ -367,6 +368,8 @@ internal sealed class CharacterDatabase : IDisposable
                 throw new InvalidOperationException($"tsCharacter 写入未影响任何行：账号 {accountId}。");
             }
 
+            // 同步命令可能已经执行，但取消发生在提交前时必须回滚，不能把关闭当成功。
+            cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
         }
         catch
@@ -520,6 +523,53 @@ internal sealed class CharacterDatabase : IDisposable
             VoiceVariant = GetInt(reader, columns, "voiceVariant"),
             VoicePitchOffset = GetFloat(reader, columns, "voicePitchOffset"),
             Team = GetInt(reader, columns, "team")
+        };
+    }
+
+    /// <summary>把已在主线程采集的独立 SSC 快照转换为导出记录，不触碰在线 Player 或数据库。</summary>
+    internal static CharacterRecord FromPlayerData(int accountId, PlayerData data)
+    {
+        return new CharacterRecord
+        {
+            Account = accountId,
+            Health = data.health,
+            MaxHealth = data.maxHealth,
+            Mana = data.mana,
+            MaxMana = data.maxMana,
+            Inventory = DecodeInventory(string.Join("~", data.inventory)),
+            ExtraSlot = data.extraSlot ?? 0,
+            SpawnX = data.spawnX,
+            SpawnY = data.spawnY,
+            SkinVariant = data.skinVariant ?? 0,
+            Hair = data.hair ?? 0,
+            HairDye = data.hairDye,
+            HairColor = data.hairColor ?? new Color(215, 90, 55),
+            PantsColor = data.pantsColor ?? new Color(255, 230, 175),
+            ShirtColor = data.shirtColor ?? new Color(175, 165, 140),
+            UnderShirtColor = data.underShirtColor ?? new Color(160, 180, 215),
+            ShoeColor = data.shoeColor ?? new Color(160, 105, 60),
+            HideVisuals = (bool[])data.hideVisuals.Clone(),
+            SkinColor = data.skinColor ?? new Color(255, 125, 90),
+            EyeColor = data.eyeColor ?? new Color(105, 90, 75),
+            QuestsCompleted = data.questsCompleted,
+            UsingBiomeTorches = data.usingBiomeTorches != 0,
+            HappyFunTorchTime = data.happyFunTorchTime != 0,
+            UnlockedBiomeTorches = data.unlockedBiomeTorches != 0,
+            CurrentLoadoutIndex = data.currentLoadoutIndex,
+            AteArtisanBread = data.ateArtisanBread != 0,
+            UsedAegisCrystal = data.usedAegisCrystal != 0,
+            UsedAegisFruit = data.usedAegisFruit != 0,
+            UsedArcaneCrystal = data.usedArcaneCrystal != 0,
+            UsedGalaxyPearl = data.usedGalaxyPearl != 0,
+            UsedGummyWorm = data.usedGummyWorm != 0,
+            UsedAmbrosia = data.usedAmbrosia != 0,
+            UnlockedSuperCart = data.unlockedSuperCart != 0,
+            EnabledSuperCart = data.enabledSuperCart != 0,
+            DeathsPve = data.deathsPVE,
+            DeathsPvp = data.deathsPVP,
+            VoiceVariant = data.voiceVariant ?? 0,
+            VoicePitchOffset = data.voicePitchOffset ?? 0f,
+            Team = data.team
         };
     }
 

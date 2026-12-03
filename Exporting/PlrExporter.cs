@@ -47,16 +47,26 @@ internal sealed class PlrExporter
     /// <summary>是否走「不改写全局 SSC 状态」的内部保存接口。</summary>
     public static bool UsesInternalSave => useInternalSave;
 
-    public string Export(CharacterDatabase database, ExportAccount account, string outputDirectory)
+    public string Export(
+        CharacterDatabase database, ExportAccount account, string outputDirectory, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         CharacterRecord record = database.ReadCharacter(account.Id)
             ?? throw new InvalidOperationException("tsCharacter 中没有该账号的人物数据。");
 
+        return Export(record, account, outputDirectory, token);
+    }
+
+    public string Export(
+        CharacterRecord record, ExportAccount account, string outputDirectory, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
         Player player = BuildPlayer(account, record);
         string path = ResolveOutputPath(outputDirectory, account);
 
+        token.ThrowIfCancellationRequested();
         BackupExisting(path);
-        WritePlayerFile(player, path);
+        WritePlayerFile(player, path, token);
 
         FileInfo info = new(path);
         if (!info.Exists)
@@ -201,7 +211,7 @@ internal sealed class PlrExporter
         }
     }
 
-    private void WritePlayerFile(Player player, string path)
+    private void WritePlayerFile(Player player, string path, CancellationToken token)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
@@ -211,6 +221,7 @@ internal sealed class PlrExporter
             Player = player
         };
 
+        token.ThrowIfCancellationRequested();
         if (useInternalSave && InternalSavePlayerFile is not null)
         {
             // 直接调用 Terraria 的内部写盘方法。SSC 拦截在公开的 Player.SavePlayer 入口，
@@ -229,7 +240,7 @@ internal sealed class PlrExporter
                 "[TShockPlrExporter] 内部保存接口没有生成文件，后续导出改用临时切换 SSC 模式的回退方案。");
         }
 
-        SaveByTogglingServerSideCharacter(data);
+        SaveByTogglingServerSideCharacter(data, token);
 
         if (!IsWritten(path))
         {
@@ -254,7 +265,7 @@ internal sealed class PlrExporter
     /// 必须在主线程执行 —— <see cref="Main.ServerSideCharacter"/> 是全服共享状态，
     /// 在后台线程改写会与服务器主循环竞争。放到主线程后，至少主循环自身不会观察到这个中间态。
     /// </summary>
-    private void SaveByTogglingServerSideCharacter(PlayerFileData data)
+    private void SaveByTogglingServerSideCharacter(PlayerFileData data, CancellationToken token)
     {
         mainThread.Invoke(
             () =>
@@ -273,7 +284,7 @@ internal sealed class PlrExporter
                     }
                 }
             },
-            MainThreadTimeout);
+            MainThreadTimeout, token);
     }
 
     private static bool IsWritten(string path)

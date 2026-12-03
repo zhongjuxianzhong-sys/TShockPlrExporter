@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using Terraria;
 using TerrariaApi.Server;
 using TShockAPI;
+using TShockAPI.Hooks;
 using TShockPlrExporter.Data;
 using TShockPlrExporter.Exporting;
 using TShockPlrExporter.Importing;
@@ -28,17 +30,18 @@ public sealed class Plugin : TerrariaPlugin
     private readonly MainThreadQueue mainThread = new();
     private readonly PlrExporter exporter;
     private readonly PlrImporter importer;
-    private readonly CancellationTokenSource shutdown = new();
+    private static readonly OperationCoordinator Operations = new();
+    private readonly OperationLifetime lifetime = new();
+    private int disposed;
 
     private Command? exportCommand;
     private Command? importCommand;
-    private int taskRunning;
-    private long taskStartedTicks;
+    private static long taskStartedTicks;
 
     public override string Name => "TShockPlrExporter";
     public override string Author => "TShockPlrExporter Contributors";
     public override string Description => "在 TShock SSC 人物数据与 Terraria .plr 文件之间导入导出。";
-    public override Version Version => new(1, 4, 0);
+    public override Version Version => new(1, 4, 1);
 
     /// <summary>消息级别。只用 TShock 的字符串接口，不碰 Color，控制台与游戏内都能正常显示。</summary>
     private enum Level
@@ -70,6 +73,9 @@ public sealed class Plugin : TerrariaPlugin
         Commands.ChatCommands.Add(exportCommand);
         Commands.ChatCommands.Add(importCommand);
         ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
+        // UUID 自动登录绕过 PlayerPreLogin；必须在 TShock 处理 ContinueConnecting2 前拦截。
+        ServerApi.Hooks.NetGetData.Register(this, OnGetData, int.MaxValue);
+        PlayerHooks.PlayerPreLogin += OnPlayerPreLogin;
         EnsureStorageDirectories();
 
         // 版本号打在启动信息里：换过 DLL 之后可以一眼确认服务器实际加载的是哪一版。
@@ -81,9 +87,9 @@ public sealed class Plugin : TerrariaPlugin
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
         {
-            shutdown.Cancel();
+            Task? task = lifetime.Stop();
             mainThread.Shutdown();
             ServerApi.Hooks.GameUpdate.Deregister(this, OnGameUpdate);
 
@@ -99,7 +105,16 @@ public sealed class Plugin : TerrariaPlugin
                 importCommand = null;
             }
 
-            shutdown.Dispose();
+            // 不在主线程 Wait：任务可能正等这个线程。账号保护直到旧任务完成才解除。
+            if (task is { IsCompleted: false })
+            {
+                _ = task.ContinueWith(_ => RemoveLoginHooks(), CancellationToken.None,
+                    TaskContinuationOptions.None, TaskScheduler.Default);
+            }
+            else
+            {
+                RemoveLoginHooks();
+            }
         }
 
         base.Dispose(disposing);
@@ -108,6 +123,40 @@ public sealed class Plugin : TerrariaPlugin
     private void OnGameUpdate(EventArgs args)
     {
         mainThread.Drain();
+    }
+
+    private void RemoveLoginHooks()
+    {
+        PlayerHooks.PlayerPreLogin -= OnPlayerPreLogin;
+        ServerApi.Hooks.NetGetData.Deregister(this, OnGetData);
+    }
+
+    private void OnPlayerPreLogin(PlayerPreLoginEventArgs args)
+    {
+        if (Operations.IsImporting(args.LoginName))
+        {
+            args.Handled = true;
+            // 不从封包回调发消息；网络操作仍在主线程执行。
+            mainThread.Enqueue(() => args.Player.SendErrorMessage("该账号正在导入角色，请稍后登录。"));
+        }
+    }
+
+    private void OnGetData(GetDataEventArgs args)
+    {
+        if (args.Handled || args.MsgID != PacketTypes.ContinueConnecting2)
+        {
+            return;
+        }
+
+        int index = args.Msg.whoAmI;
+        TSPlayer? player = index >= 0 && index < TShock.Players.Length ? TShock.Players[index] : null;
+        if (player is not null && Operations.IsImporting(player.Name))
+        {
+            args.Handled = true;
+            // 自动登录前拦截，无须触碰账号表或在主线程执行数据库查询。
+            mainThread.Enqueue(() => player.Kick(
+                "该账号正在导入角色，请稍后重新连接。", force: true, silent: true, saveSSI: false));
+        }
     }
 
     private void ExportCommand(CommandArgs args)
@@ -121,28 +170,7 @@ public sealed class Plugin : TerrariaPlugin
         TSPlayer requester = args.Player;
         string target = args.Parameters[0];
 
-        if (!TryStartTask(requester, "导出"))
-        {
-            return;
-        }
-
-        // 放到后台线程：批量导出的 SQL 查询、Player 构造和写盘都是同步操作，
-        // 留在命令线程上会卡住服务器（控制台命令线程或客户端封包线程）。
-        _ = Task.Run(() => RunExport(requester, target), CancellationToken.None)
-            .ContinueWith(
-                task =>
-                {
-                    EndTask();
-
-                    // RunExport 内部已经全包了 try/catch，但如果连 catch 里的日志调用都抛了，
-                    // 异常会落到这里。不观测的话任务就彻底无声无息地消失。
-                    if (task.IsFaulted)
-                    {
-                        SafeLogError($"[TShockPlrExporter] 导出任务异常终止：{task.Exception}");
-                        Notify(requester, "导出任务异常终止，详情见服务器日志。", Level.Error);
-                    }
-                },
-                TaskScheduler.Default);
+        StartTask(requester, "导出", token => RunExport(requester, target, token));
     }
 
     private void ImportCommand(CommandArgs args)
@@ -157,50 +185,61 @@ public sealed class Plugin : TerrariaPlugin
         string target = args.Parameters[0];
         string fileName = args.Parameters[1];
 
-        if (!TryStartTask(requester, "导入"))
-        {
-            return;
-        }
-
-        _ = Task.Run(() => RunImport(requester, target, fileName), CancellationToken.None)
-            .ContinueWith(
-                task =>
-                {
-                    EndTask();
-
-                    if (task.IsFaulted)
-                    {
-                        SafeLogError($"[TShockPlrExporter] 导入任务异常终止：{task.Exception}");
-                        Notify(requester, "导入任务异常终止，详情见服务器日志。", Level.Error);
-                    }
-                },
-                TaskScheduler.Default);
+        StartTask(requester, "导入", token => RunImport(requester, target, fileName, token));
     }
 
-    /// <summary>
-    /// 导出和导入都会构造 Player、访问数据库并写盘，共用一把任务锁避免互相踩状态。
-    /// </summary>
-    private bool TryStartTask(TSPlayer requester, string taskName)
+    /// <summary>全局租约直到后台任务和其主线程动作都结束才释放，关闭拒绝新任务。</summary>
+    private void StartTask(TSPlayer requester, string taskName, Action<CancellationToken> operation)
     {
-        if (Interlocked.CompareExchange(ref taskRunning, 1, 0) != 0)
+        IDisposable lease;
+        try
+        {
+            lease = Operations.StartTask();
+        }
+        catch (InvalidOperationException)
         {
             TimeSpan elapsed = new(Math.Max(0, DateTime.UtcNow.Ticks - Interlocked.Read(ref taskStartedTicks)));
             requester.SendErrorMessage(
                 $"已有玩家存档任务正在执行（已运行 {elapsed.TotalSeconds:F0} 秒），请等它结束后再试。");
-            return false;
+            return;
         }
 
-        Interlocked.Exchange(ref taskStartedTicks, DateTime.UtcNow.Ticks);
-        requester.SendInfoMessage($"{taskName}任务已开始，完成后会在这里汇总结果。");
-        return true;
+        try
+        {
+            Interlocked.Exchange(ref taskStartedTicks, DateTime.UtcNow.Ticks);
+            requester.SendInfoMessage($"{taskName}任务已开始，完成后会在这里汇总结果。");
+            _ = lifetime.Start(token =>
+            {
+                using (lease)
+                {
+                    try
+                    {
+                        token.ThrowIfCancellationRequested();
+                        operation(token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        SafeLogWarn($"[TShockPlrExporter] 插件正在卸载，{taskName}任务已取消。");
+                    }
+                    catch (Exception ex)
+                    {
+                        SafeLogError($"[TShockPlrExporter] {taskName}任务异常终止：{ex}");
+                        Notify(requester, $"{taskName}任务异常终止，详情见服务器日志。", Level.Error);
+                    }
+                }
+
+                return Task.CompletedTask;
+            });
+        }
+        catch (Exception ex)
+        {
+            lease.Dispose();
+            SafeLogError($"[TShockPlrExporter] 无法开始{taskName}任务：{ex}");
+            Notify(requester, $"无法开始{taskName}任务，插件可能正在卸载。", Level.Error);
+        }
     }
 
-    private void EndTask()
-    {
-        Interlocked.Exchange(ref taskRunning, 0);
-    }
-
-    private void RunExport(TSPlayer requester, string target)
+    private void RunExport(TSPlayer requester, string target, CancellationToken token)
     {
         // 给这次导出一个短编号：聊天里只报编号，详细异常留在日志里，
         // 避免把服务器绝对路径和内部异常信息直接发给玩家。
@@ -223,8 +262,12 @@ public sealed class Plugin : TerrariaPlugin
                 return;
             }
 
-            FlushOnlineCharacters(accounts, traceId);
-            ExportAll(requester, database, accounts, exportRoot, traceId);
+            IReadOnlyDictionary<int, PlayerData> snapshots = CaptureOnlineCharacters(accounts, traceId, token);
+            ExportAll(requester, database, accounts, exportRoot, traceId, snapshots, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (FileNotFoundException)
         {
@@ -259,7 +302,7 @@ public sealed class Plugin : TerrariaPlugin
         }
     }
 
-    private void RunImport(TSPlayer requester, string target, string fileName)
+    private void RunImport(TSPlayer requester, string target, string fileName, CancellationToken token)
     {
         string traceId = Guid.NewGuid().ToString("N")[..8];
 
@@ -291,7 +334,9 @@ public sealed class Plugin : TerrariaPlugin
 
             // 先把文件完整读入并修正危险字段，确认可导入后再踢出在线玩家。
             Player importedPlayer = importer.Load(importPath, account);
-            EnsureTargetOffline(account, requester, traceId);
+            token.ThrowIfCancellationRequested();
+            using IDisposable protection = Operations.ProtectImport(account);
+            EnsureTargetOffline(account, requester, traceId, token);
 
             string? backupPath = null;
             using (CharacterDatabase database = CharacterDatabase.Open())
@@ -300,13 +345,15 @@ public sealed class Plugin : TerrariaPlugin
                 {
                     string backupRoot = Path.Combine(Path.GetFullPath(TShock.SavePath), BackupDirectoryName);
                     Directory.CreateDirectory(backupRoot);
-                    backupPath = exporter.Export(database, account, backupRoot);
+                    backupPath = exporter.Export(database, account, backupRoot, token);
                     SafeLogInfo(
                         $"[TShockPlrExporter][{traceId}] 导入前已备份账号 {account.Id}（{account.Name}）的 SSC 到 {backupPath}");
                 }
             }
 
-            importer.WriteToSsc(importedPlayer, account);
+            token.ThrowIfCancellationRequested();
+            AssertTargetOffline(account, token);
+            importer.WriteToSsc(importedPlayer, account, token);
 
             string backupMessage = backupPath is null
                 ? "目标账号原本没有 SSC 数据，未生成备份。"
@@ -320,6 +367,10 @@ public sealed class Plugin : TerrariaPlugin
                 requester,
                 $"导入完成：{account.Name}（ID {account.Id}）已写入 SSC。{backupMessage}（编号 {traceId}）",
                 Level.Success);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (FileNotFoundException ex)
         {
@@ -336,9 +387,9 @@ public sealed class Plugin : TerrariaPlugin
     /// <summary>
     /// 在线玩家的当前状态会在断开或保存时覆盖 tsCharacter，因此导入前必须让目标账号离线。
     /// </summary>
-    private void EnsureTargetOffline(ExportAccount account, TSPlayer requester, string traceId)
+    private void EnsureTargetOffline(ExportAccount account, TSPlayer requester, string traceId, CancellationToken token)
     {
-        List<TSPlayer> online = GetOnlineTargets(account.Id);
+        List<TSPlayer> online = GetOnlineTargets(account.Id, token);
         if (online.Count == 0)
         {
             return;
@@ -357,7 +408,7 @@ public sealed class Plugin : TerrariaPlugin
                 {
                     foreach (TSPlayer player in online)
                     {
-                        if (!player.Active || player.Account?.ID != account.Id)
+                        if (!player.IsLoggedIn || player.Account?.ID != account.Id)
                         {
                             continue;
                         }
@@ -373,29 +424,33 @@ public sealed class Plugin : TerrariaPlugin
                         }
                     }
                 },
-                MainThreadTimeout);
+                MainThreadTimeout, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             throw new InvalidOperationException($"踢出目标账号在线会话失败：{ex.Message}", ex);
         }
 
-        DateTime deadline = DateTime.UtcNow + ImportKickTimeout;
-        while (GetOnlineTargets(account.Id).Count != 0)
+        Stopwatch waiting = Stopwatch.StartNew();
+        while (GetOnlineTargets(account.Id, token).Count != 0)
         {
-            if (DateTime.UtcNow >= deadline)
+            if (waiting.Elapsed >= ImportKickTimeout)
             {
                 throw new TimeoutException(
                     $"等待账号 {account.Name}（ID {account.Id}）离线超时，导入已中止，未修改 SSC。");
             }
 
-            Thread.Sleep(200);
+            WaitForCleanup(TimeSpan.FromMilliseconds(200), token);
         }
 
         // 给 TShock 的断开处理留出完成状态保存和连接清理的时间。
-        Thread.Sleep(ImportOfflineSettleDelay);
+        WaitForCleanup(ImportOfflineSettleDelay, token);
 
-        List<TSPlayer> remaining = GetOnlineTargets(account.Id);
+        List<TSPlayer> remaining = GetOnlineTargets(account.Id, token);
         if (remaining.Count != 0)
         {
             throw new InvalidOperationException(
@@ -403,12 +458,45 @@ public sealed class Plugin : TerrariaPlugin
         }
     }
 
-    private static List<TSPlayer> GetOnlineTargets(int accountId)
+    private static void WaitForCleanup(TimeSpan delay, CancellationToken token)
     {
-        return TShock.Players
-            .Where(player => player is { Active: true, IsLoggedIn: true }
-                && player.Account?.ID == accountId)
-            .ToList();
+        if (token.WaitHandle.WaitOne(delay))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+    }
+
+    private void AssertTargetOffline(ExportAccount account, CancellationToken token)
+    {
+        if (GetOnlineTargets(account.Id, token).Count != 0)
+        {
+            throw new InvalidOperationException("目标账号又重新上线，导入已中止，未修改 SSC。");
+        }
+    }
+
+    private List<TSPlayer> GetOnlineTargets(int accountId, CancellationToken token)
+    {
+        List<TSPlayer> online = new();
+        mainThread.Invoke(() => online.AddRange(TShock.Players
+            .Where(player => IsTargetSession(player, accountId))),
+            MainThreadTimeout, token);
+        return online;
+    }
+
+    internal static bool IsTargetSession(TSPlayer? player, int accountId)
+    {
+        return player is { IsLoggedIn: true } && player.Account?.ID == accountId;
+    }
+
+    /// <summary>仅在主线程调用；脱离在线数组引用并使用 SSC 服务器死亡计数。</summary>
+    internal static PlayerData CaptureCharacter(TSPlayer player)
+    {
+        PlayerData snapshot = new(includingStarterInventory: false);
+        snapshot.CopyCharacter(player);
+        snapshot.hideVisuals = (bool[])snapshot.hideVisuals.Clone();
+        snapshot.deathsPVE = player.sscDeathsPVE;
+        snapshot.deathsPVP = player.sscDeathsPVP;
+        return snapshot;
     }
 
     private void ExportAll(
@@ -416,7 +504,9 @@ public sealed class Plugin : TerrariaPlugin
         CharacterDatabase database,
         IReadOnlyList<ExportAccount> accounts,
         string exportRoot,
-        string traceId)
+        string traceId,
+        IReadOnlyDictionary<int, PlayerData> snapshots,
+        CancellationToken token)
     {
         int success = 0;
         List<string> failures = new();
@@ -424,7 +514,7 @@ public sealed class Plugin : TerrariaPlugin
 
         foreach (ExportAccount account in accounts)
         {
-            if (shutdown.IsCancellationRequested)
+            if (token.IsCancellationRequested)
             {
                 aborted = true;
                 SafeLogWarn($"[TShockPlrExporter][{traceId}] 插件正在卸载，导出提前结束。");
@@ -433,7 +523,9 @@ public sealed class Plugin : TerrariaPlugin
 
             try
             {
-                string path = exporter.Export(database, account, exportRoot);
+                string path = snapshots.TryGetValue(account.Id, out PlayerData? snapshot)
+                    ? exporter.Export(CharacterDatabase.FromPlayerData(account.Id, snapshot), account, exportRoot, token)
+                    : exporter.Export(database, account, exportRoot, token);
                 success++;
                 SafeLogInfo(
                     $"[TShockPlrExporter][{traceId}] 已导出账号 {account.Id}（{account.Name}）→ {path}");
@@ -470,91 +562,59 @@ public sealed class Plugin : TerrariaPlugin
     }
 
     /// <summary>
-    /// 在线玩家的 SSC 数据只有在特定时机才会落库，直接读 tsCharacter 拿到的是上一次保存的旧状态。
-    /// 导出前先把这些玩家的当前 TPlayer 状态复制到 TShock 的 PlayerData 缓存并写库，
-    /// 否则命令会报「成功」，而文件里是过期内容。
+    /// 在主线程采集独立 SSC 快照，后台只导出快照而不回写数据库。
+    /// 延迟把旧快照写入 SSC 会覆盖 TShock 稍后保存的新状态，不能把同步写简单移到后台。
     /// </summary>
-    private void FlushOnlineCharacters(IReadOnlyList<ExportAccount> accounts, string traceId)
+    private IReadOnlyDictionary<int, PlayerData> CaptureOnlineCharacters(
+        IReadOnlyList<ExportAccount> accounts, string traceId, CancellationToken token)
     {
+        Dictionary<int, PlayerData> snapshots = new();
         HashSet<int> targetIds = accounts.Select(account => account.Id).ToHashSet();
-
-        List<TSPlayer> online = TShock.Players
-            .Where(player => player is { Active: true, IsLoggedIn: true }
-                && player.Account is not null
-                && targetIds.Contains(player.Account.ID))
-            .ToList();
-
-        if (online.Count == 0)
-        {
-            return;
-        }
-
-        int synced = 0;
-        int failed = 0;
-
         try
         {
-            mainThread.Invoke(
-                () =>
+            mainThread.Invoke(() =>
+            {
+                foreach (TSPlayer? player in TShock.Players)
                 {
-                    foreach (TSPlayer player in online)
+                    if (player is not { Active: true, IsLoggedIn: true } || player.Account is null
+                        || !targetIds.Contains(player.Account.ID))
                     {
-                        if (!player.Active || player.Account is null)
-                        {
-                            continue;
-                        }
-
-                        try
-                        {
-                            if (player.HasPermission(Permissions.bypassssc))
-                            {
-                                failed++;
-                                SafeLogWarn(
-                                    $"[TShockPlrExporter][{traceId}] 在线玩家 {player.Name}（ID {player.Account.ID}）" +
-                                    "启用了 tshock.ignore.ssc，跳过 SSC 落库，导出的可能是较旧的数据。");
-                                continue;
-                            }
-
-                            player.PlayerData.CopyCharacter(player);
-
-                            if (!TShock.CharacterDB.InsertPlayerData(player))
-                            {
-                                failed++;
-                                SafeLogWarn(
-                                    $"[TShockPlrExporter][{traceId}] 同步在线玩家 {player.Name}（ID {player.Account.ID}）" +
-                                    "的 SSC 数据失败：InsertPlayerData 返回 false。");
-                                continue;
-                            }
-
-                            synced++;
-                        }
-                        catch (Exception ex)
-                        {
-                            failed++;
-                            SafeLogWarn(
-                                $"[TShockPlrExporter][{traceId}] 同步在线玩家 {player.Name}（ID {player.Account.ID}）的 SSC 数据失败：{ex.Message}");
-                        }
+                        continue;
                     }
-                },
-                MainThreadTimeout);
 
-            if (failed == 0)
-            {
-                SafeLogInfo(
-                    $"[TShockPlrExporter][{traceId}] 已先同步 {synced} 名在线玩家的 SSC 数据：" +
-                    string.Join("、", online.Select(player => player.Name)));
-            }
-            else
-            {
-                SafeLogWarn(
-                    $"[TShockPlrExporter][{traceId}] 在线玩家 SSC 数据同步：成功 {synced} 名，失败 {failed} 名，导出的可能是较旧的数据。");
-            }
+                    int id = player.Account.ID;
+                    if (player.State < 10 || player.HasPermission(Permissions.bypassssc))
+                    {
+                        SafeLogWarn($"[TShockPlrExporter][{traceId}] 账号 {id} 尚未完成进服或忽略 SSC，使用已保存数据。");
+                        continue;
+                    }
+
+                    try
+                    {
+                        snapshots[id] = CaptureCharacter(player);
+                    }
+                    catch (Exception ex)
+                    {
+                        SafeLogWarn($"[TShockPlrExporter][{traceId}] 采集在线账号 {id} 快照失败：{ex.Message}");
+                    }
+                }
+            }, MainThreadTimeout, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            SafeLogWarn(
-                $"[TShockPlrExporter][{traceId}] 同步在线玩家 SSC 数据失败，导出的可能是较旧的数据：{ex.Message}");
+            SafeLogWarn($"[TShockPlrExporter][{traceId}] 在线快照采集失败，使用已保存数据：{ex.Message}");
         }
+
+        if (snapshots.Count != 0)
+        {
+            SafeLogInfo($"[TShockPlrExporter][{traceId}] 已采集 {snapshots.Count} 个在线账号快照，未改写 SSC。");
+        }
+
+        return snapshots;
     }
 
     /// <summary>

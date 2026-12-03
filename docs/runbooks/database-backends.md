@@ -90,3 +90,10 @@ SELECT count(*) FROM "tsCharacter";
 - 不要把数据库密码写入 AGENTS、runbook 或 issue。
 - 大范围修复前先备份数据库。
 - 若怀疑写入失败或事务未完成，先停止服务器并保留日志，再决定恢复步骤。
+
+## 取消与依赖维护
+
+- SSC 写入使用独立连接事务，执行后、提交前检查卸载取消；收到取消或异常时回滚。已开始的同步提交不能安全强停，应以日志和最终数据库状态为准。
+- 在线导出使用内存快照，不再为导出同步写库；不要为加速导出把旧快照延迟写回 SSC。
+- 定期运行 `dotnet list TShockPlrExporter.csproj package --vulnerable --include-transitive`，同时核对实际 TShock 运行库。当前传递依赖告警包括 SQLitePCLRaw.lib.e_sqlite3 2.1.10 和 System.Text.Json 8.0.4；编译依赖不随插件部署，单独改引用不能证明服务器风险消除。
+- .NET 9 已于 2026-11-10 结束官方支持，迁移需先确认 TShock/OTAPI 兼容；不要单独改变目标框架或复制数据库运行库。参见 [.NET 支持政策](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core)、[SQLite 公告](https://github.com/advisories/GHSA-2m69-gcr7-jv3q)、[JSON 公告](https://github.com/advisories/GHSA-8g4q-xg66-9fp4)。
